@@ -30,6 +30,10 @@
   var cc = !bg && q.get('cc') === '1';
   var tv = q.get('tv') === '1';
   var ccDone = false;
+  // Player sempre pronto (capas da TV): abre sem vídeo e troca de vídeo pelo comando 'load', sem recarregar.
+  // Cada vídeo tem um número (n); os avisos levam esse número para o app ignorar avisos do vídeo anterior.
+  var seq = 0;
+  var soundCheck = null;
 
   // Legenda em português: usa a faixa em português se existir; senão pede a tradução automática do YouTube.
   // (Comando não documentado do YouTube: se um dia parar de funcionar, o trailer só fica sem legenda.)
@@ -53,14 +57,27 @@
 
   function send(m) {
     m.nexoYt = 1;
+    if (seq) m.n = seq;
     try { parent.postMessage(JSON.stringify(m), '*'); } catch (e) { /* ignore */ }
   }
 
   send({ ev: 'hello' }); // avisa o app que esta é a página certa (e não uma página de erro)
 
+  // Sem som só porque o aparelho não deixou começar com som: tenta de novo sem som e avisa o app.
+  function checkSound(p, mySeq) {
+    clearTimeout(soundCheck);
+    if (muted) return;
+    soundCheck = setTimeout(function () {
+      try {
+        if (mySeq !== seq) return;
+        var st = p.getPlayerState();
+        if (!started && (st === -1 || st === 5)) { autoMuted = true; p.mute(); p.playVideo(); send({ ev: 'muted' }); }
+      } catch (x) { /* ignore */ }
+    }, 6000);
+  }
+
   window.onYouTubeIframeAPIReady = function () {
-    player = new YT.Player('p', {
-      videoId: id,
+    var cfg = {
       width: '100%',
       height: '100%',
       playerVars: {
@@ -70,17 +87,14 @@
       },
       events: {
         onReady: function (e) {
+          send({ ev: 'apiready' });
+          if (!id) return; // player pronto, esperando o primeiro vídeo
           if (muted) e.target.mute(); else e.target.unMute();
           e.target.playVideo();
           send({ ev: 'ready' });
           // Aparelho que não deixa começar com som: começa sem som e avisa o app (o botão mostra "sem som").
           // (TV lenta demora para começar: espera bem mais antes de concluir que o som foi bloqueado.)
-          if (!muted) setTimeout(function () {
-            try {
-              var st = e.target.getPlayerState();
-              if (!started && (st === -1 || st === 5)) { autoMuted = true; e.target.mute(); e.target.playVideo(); send({ ev: 'muted' }); }
-            } catch (x) { /* ignore */ }
-          }, 6000);
+          checkSound(e.target, seq);
         },
         onStateChange: function (e) {
           if (e.data === 1 || e.data === 3) started = true;
@@ -106,7 +120,9 @@
         onApiChange: function () { ptCaptions(); },
         onError: function (e) { send({ ev: 'error', code: e.data }); },
       },
-    });
+    };
+    if (id) cfg.videoId = id;
+    player = new YT.Player('p', cfg);
     timer = setInterval(function () {
       if (player && player.getCurrentTime) send({ ev: 'time', t: player.getCurrentTime() || 0, d: player.getDuration() || 0 });
     }, 1000);
@@ -124,6 +140,17 @@
       case 'unmute': player.unMute(); player.setVolume(100); break;
       case 'seekBy': player.seekTo(Math.max(0, (player.getCurrentTime() || 0) + (m.n || 0)), true); break;
       case 'stop': clearInterval(timer); player.stopVideo(); break;
+      // Player sempre pronto: troca de vídeo na hora (sem carregar o YouTube de novo).
+      case 'load':
+        seq = m.n || seq + 1;
+        started = false; autoMuted = false; triedSound = false;
+        muted = !!m.mute;
+        try { if (muted) player.mute(); else { player.unMute(); player.setVolume(100); } } catch (x) { /* ignore */ }
+        player.loadVideoById({ videoId: m.id, startSeconds: m.start || 0 });
+        checkSound(player, seq);
+        break;
+      // Para o vídeo e fica esperando o próximo.
+      case 'idle': clearTimeout(soundCheck); player.stopVideo(); break;
     }
   });
 
