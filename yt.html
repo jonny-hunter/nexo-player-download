@@ -24,8 +24,6 @@
   var start = Number(q.get('start')) || 0;
   var muted = q.get('mute') !== '0';
   var started = false;
-  var autoMuted = false; // sem som só porque não começou a tempo (propaganda ou aparelho que bloqueou)
-  var triedSound = false;
   var ctl = bg ? 0 : (q.get('ctl') === '0' ? 0 : 1);
   var cc = !bg && q.get('cc') === '1';
   var tv = q.get('tv') === '1';
@@ -33,7 +31,49 @@
   // Player sempre pronto (capas da TV): abre sem vídeo e troca de vídeo pelo comando 'load', sem recarregar.
   // Cada vídeo tem um número (n); os avisos levam esse número para o app ignorar avisos do vídeo anterior.
   var seq = 0;
-  var soundCheck = null;
+  // Propaganda sem som: o vídeo sempre começa sem som. Durante a propaganda o tempo do trailer fica parado;
+  // quando ele começa a andar, é o trailer de verdade: aí liga o som (se o app quer som) e avisa 'live'
+  // (o app só mostra o clipe nessa hora, sem o botão de play do YouTube). Se parar para carregar, avisa 'stall'.
+  var gateMuted = false, live = false, adv = 0, stallN = 0, lastT = -1, base = 0, soundBlocked = false;
+  function gateStart(p, from) {
+    live = false; adv = 0; stallN = 0; lastT = -1; base = from || 0; soundBlocked = false;
+    gateMuted = false;
+    if (!muted) { try { p.mute(); gateMuted = true; } catch (x) { /* ignore */ } }
+  }
+  function soundOn(p) {
+    if (muted || !gateMuted || soundBlocked) return;
+    gateMuted = false;
+    try { p.unMute(); p.setVolume(100); } catch (x) { /* ignore */ }
+    var my = seq;
+    // Aparelho que pausa o vídeo quando liga o som: volta sem som e continua tocando (avisa o app).
+    setTimeout(function () {
+      try {
+        if (my !== seq) return;
+        if (p.getPlayerState() !== 1 && p.getPlayerState() !== 3 && !p.isMuted()) { soundBlocked = true; p.mute(); p.playVideo(); send({ ev: 'muted' }); }
+      } catch (x) { /* ignore */ }
+    }, 1200);
+  }
+  function tick() {
+    var p = player;
+    if (!p || !p.getPlayerState || !p.getCurrentTime) return;
+    var st, t;
+    try { st = p.getPlayerState(); t = p.getCurrentTime() || 0; } catch (x) { return; }
+    var moving = st === 1 && lastT >= 0 && t > lastT + 0.04 && t >= base - 0.5;
+    if (!live) {
+      adv = moving ? adv + 1 : 0;
+      if (adv >= 2) { live = true; stallN = 0; soundOn(p); send({ ev: 'live' }); }
+    } else {
+      stallN = moving ? 0 : stallN + 1;
+      // Parado por ~1 s (carregando, pausado ou propaganda no meio): esconde o clipe e tira o som até voltar.
+      if (stallN >= 4 && st !== 0) {
+        live = false; adv = 0;
+        if (!muted && !soundBlocked) { try { if (!p.isMuted()) { p.mute(); gateMuted = true; } } catch (x) { /* ignore */ } }
+        send({ ev: 'stall' });
+      }
+    }
+    lastT = t;
+  }
+  setInterval(tick, 250);
 
   // Legenda em português: usa a faixa em português se existir; senão pede a tradução automática do YouTube.
   // (Comando não documentado do YouTube: se um dia parar de funcionar, o trailer só fica sem legenda.)
@@ -61,20 +101,7 @@
     try { parent.postMessage(JSON.stringify(m), '*'); } catch (e) { /* ignore */ }
   }
 
-  send({ ev: 'hello' }); // avisa o app que esta é a página certa (e não uma página de erro)
-
-  // Sem som só porque o aparelho não deixou começar com som: tenta de novo sem som e avisa o app.
-  function checkSound(p, mySeq) {
-    clearTimeout(soundCheck);
-    if (muted) return;
-    soundCheck = setTimeout(function () {
-      try {
-        if (mySeq !== seq) return;
-        var st = p.getPlayerState();
-        if (!started && (st === -1 || st === 5)) { autoMuted = true; p.mute(); p.playVideo(); send({ ev: 'muted' }); }
-      } catch (x) { /* ignore */ }
-    }, 6000);
-  }
+  send({ ev: 'hello', g: 1 }); // avisa o app que esta é a página certa (g: avisa 'live'/'stall')
 
   window.onYouTubeIframeAPIReady = function () {
     var cfg = {
@@ -89,27 +116,13 @@
         onReady: function (e) {
           send({ ev: 'apiready' });
           if (!id) return; // player pronto, esperando o primeiro vídeo
-          if (muted) e.target.mute(); else e.target.unMute();
+          gateStart(e.target, start);
+          if (muted) e.target.mute();
           e.target.playVideo();
           send({ ev: 'ready' });
-          // Aparelho que não deixa começar com som: começa sem som e avisa o app (o botão mostra "sem som").
-          // (TV lenta demora para começar: espera bem mais antes de concluir que o som foi bloqueado.)
-          checkSound(e.target, seq);
         },
         onStateChange: function (e) {
           if (e.data === 1 || e.data === 3) started = true;
-          // O trailer começou de verdade (a propaganda acabou): liga o som de volta. Se o aparelho pausar por
-          // causa do som, volta sem som e continua tocando.
-          if (e.data === 1 && autoMuted && !triedSound) {
-            triedSound = true;
-            try { e.target.unMute(); e.target.setVolume(100); } catch (x) { /* ignore */ }
-            setTimeout(function () {
-              try {
-                if (e.target.getPlayerState() === 1 && !e.target.isMuted()) { autoMuted = false; send({ ev: 'unmuted' }); }
-                else { e.target.mute(); e.target.playVideo(); }
-              } catch (x) { /* ignore */ }
-            }, 1200);
-          }
           send({ ev: 'state', s: e.data });
           if (e.data === 1 && cc && !ccDone) {
             try { e.target.loadModule('captions'); } catch (x) { /* ignore */ }
@@ -136,21 +149,21 @@
       case 'play': player.playVideo(); break;
       case 'pause': player.pauseVideo(); break;
       case 'toggle': if (player.getPlayerState() === 1) player.pauseVideo(); else player.playVideo(); break;
-      case 'mute': player.mute(); break;
-      case 'unmute': player.unMute(); player.setVolume(100); break;
+      case 'mute': muted = true; gateMuted = false; player.mute(); break;
+      case 'unmute': muted = false; gateMuted = false; soundBlocked = false; player.unMute(); player.setVolume(100); break;
       case 'seekBy': player.seekTo(Math.max(0, (player.getCurrentTime() || 0) + (m.n || 0)), true); break;
       case 'stop': clearInterval(timer); player.stopVideo(); break;
       // Player sempre pronto: troca de vídeo na hora (sem carregar o YouTube de novo).
       case 'load':
         seq = m.n || seq + 1;
-        started = false; autoMuted = false; triedSound = false;
+        started = false;
         muted = !!m.mute;
-        try { if (muted) player.mute(); else { player.unMute(); player.setVolume(100); } } catch (x) { /* ignore */ }
+        gateStart(player, m.start || 0);
+        if (muted) { try { player.mute(); } catch (x) { /* ignore */ } }
         player.loadVideoById({ videoId: m.id, startSeconds: m.start || 0 });
-        checkSound(player, seq);
         break;
       // Para o vídeo e fica esperando o próximo.
-      case 'idle': clearTimeout(soundCheck); player.stopVideo(); break;
+      case 'idle': live = false; adv = 0; player.stopVideo(); break;
     }
   });
 
